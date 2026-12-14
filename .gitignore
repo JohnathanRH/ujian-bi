@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Local scratch
+.wb_tmp.json
+.wbcty.json
+tools/__pycache__/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Airflow
+airflow.db
+airflow-webserver.pid
+logs/
+standalone_admin_password.txt
+airflow.cfg
+.wb_cache.json

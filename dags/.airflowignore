@@ -1,0 +1,3 @@
+# The shared warehouse library lives in dags/include/ and must not be parsed
+# as a DAG file by the scheduler.
+include/

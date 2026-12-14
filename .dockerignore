@@ -1,0 +1,14 @@
+.git
+.gitattributes
+.github
+**/__pycache__
+**/*.pyc
+.venv
+venv
+tools
+*.xlsx
+logs
+airflow.db
+.wb_tmp.json
+.wbcty.json
+README.md

@@ -1,0 +1,350 @@
+# =============================================================================
+#  Drug Intelligence & Public Health Analytics Data Warehouse
+#  ---------------------------------------------------------------------
+#  Networks
+#    dw_net  : internal bridge shared by the whole DW stack (Airflow, RustFS,
+#              OLAP MySQL, Metabase).  Also carries outbound HTTPS so the
+#              World Bank API can be pulled by the extract DAG.
+#    oltp_net: separate application network hosting ONLY the source OLTP
+#              MySQL.  Airflow joins this network so it can read the OLTP
+#              database with a read-only account; the OLTP database itself
+#              has no knowledge of the DW stack.
+#
+#  Start everything with:   docker compose up -d --build
+# =============================================================================
+name: ${COMPOSE_PROJECT_NAME:-drug-intel-dw}
+
+x-airflow-env: &airflow-env
+  AIRFLOW__CORE__EXECUTOR: ${AIRFLOW_EXECUTOR:-LocalExecutor}
+  AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+  AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "False"
+  AIRFLOW__CORE__PLUGINS_FOLDER: /opt/airflow/plugins
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${AIRFLOW_POSTGRES_USER:-airflow}:${AIRFLOW_POSTGRES_PASSWORD:-airflow_pw}@airflow-postgres:5432/${AIRFLOW_POSTGRES_DB:-airflow}
+  AIRFLOW__WEBSERVER__SECRET_KEY: dw_secret_key_change_me
+  AIRFLOW__WEBSERVER__EXPOSE_CONFIG: "False"
+  AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: "30"
+  AIRFLOW__OPERATORS__DEFAULT_BASE_URL: http://airflow:8080
+  # --- object storage (RustFS / S3 landing zone) ---
+  DW_S3_ENDPOINT_URL: http://rustfs:9000
+  DW_S3_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
+  DW_S3_SECRET_KEY: ${RUSTFS_SECRET_KEY}
+  DW_S3_BUCKET: ${RUSTFS_BUCKET:-dw-landing}
+  AWS_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY}
+  AWS_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY}
+  AWS_DEFAULT_REGION: us-east-1
+  # --- source OLTP (read-only) ---
+  DW_OLTP_HOST: oltp-mysql
+  DW_OLTP_PORT: "3306"
+  DW_OLTP_DB: ${OLTP_DB_NAME:-oltrafficking}
+  DW_OLTP_USER: ${OLTP_DB_READONLY_USER:-dw_reader}
+  DW_OLTP_PASSWORD: ${OLTP_DB_READONLY_PASSWORD:-dw_reader_pw}
+  # --- target OLAP / star schema ---
+  DW_OLAP_HOST: olap-mysql
+  DW_OLAP_PORT: "3306"
+  DW_OLAP_DB: ${OLAP_DB_NAME:-olap_dw}
+  DW_OLAP_USER: ${OLAP_DB_USER:-dw_admin}
+  DW_OLAP_PASSWORD: ${OLAP_DB_PASSWORD:-dw_admin_pw}
+  # --- external API ---
+  DW_WORLD_BANK_URL: ${WORLD_BANK_POP_INDICATOR_URL}
+  PYTHONPATH: /opt/airflow/dags/include
+  TZ: ${TZ:-UTC}
+
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: images/airflow/Dockerfile
+  image: drug-intel-dw/airflow:${AIRFLOW_TAG:-2.10.5-python3.12}
+  restart: unless-stopped
+  environment: *airflow-env
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./scripts:/opt/airflow/scripts
+    - ./:/opt/airflow/project
+    - airflow-logs:/opt/airflow/logs
+  networks:
+    - dw_net
+    - oltp_net
+
+services:
+  # ---------------------------------------------------------------------------
+  # 1. Source operational OLTP database (external application network only)
+  # ---------------------------------------------------------------------------
+  oltp-mysql:
+    image: mysql:${MYSQL_TAG:-8.0}
+    container_name: oltp-mysql
+    restart: unless-stopped
+    command: >
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+      --max_allowed_packet=256M
+      --local-infile=1
+    environment:
+      MYSQL_ROOT_PASSWORD: ${OLTP_ROOT_PASSWORD:-root_pw_change_me}
+      MYSQL_DATABASE: ${OLTP_DB_NAME:-oltrafficking}
+      MYSQL_USER: ${OLTP_DB_USER:-oltp_app}
+      MYSQL_PASSWORD: ${OLTP_DB_PASSWORD:-oltp_app_pw}
+      TZ: ${TZ:-UTC}
+    ports:
+      - "${OLTP_MYSQL_HOST_PORT:-3306}:3306"
+    volumes:
+      - oltp-data:/var/lib/mysql
+      - ./db/oltp/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 40s
+    networks:
+      - oltp_net
+
+  # ---------------------------------------------------------------------------
+  # 2. One-shot operational data seeder (fills 2015-2024 records)
+  # ---------------------------------------------------------------------------
+  oltp-seeder:
+    build:
+      context: .
+      dockerfile: images/seeder/Dockerfile
+    image: drug-intel-dw/oltp-seeder:latest
+    container_name: oltp-seeder
+    restart: "no"
+    environment:
+      DW_OLTP_HOST: oltp-mysql
+      DW_OLTP_PORT: "3306"
+      DW_OLTP_DB: ${OLTP_DB_NAME:-oltrafficking}
+      DW_OLTP_USER: ${OLTP_DB_USER:-oltp_app}
+      DW_OLTP_PASSWORD: ${OLTP_DB_PASSWORD:-oltp_app_pw}
+      DW_OLTP_ROOT_PASSWORD: ${OLTP_ROOT_PASSWORD:-root_pw_change_me}
+      SEEDER_RANDOM_SEED: ${SEEDER_RANDOM_SEED:-20240601}
+      SEEDER_START_YEAR: ${SEEDER_START_YEAR:-2015}
+      SEEDER_END_YEAR: ${SEEDER_END_YEAR:-2024}
+      TZ: ${TZ:-UTC}
+    depends_on:
+      oltp-mysql:
+        condition: service_healthy
+    networks:
+      - oltp_net
+
+  # ---------------------------------------------------------------------------
+  # 3. RustFS - S3 compatible landing zone (dw-landing bucket)
+  # ---------------------------------------------------------------------------
+  rustfs:
+    image: rustfs/rustfs:${RUSTFS_TAG:-latest}
+    container_name: rustfs
+    restart: unless-stopped
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_CONSOLE_ENABLE: "${RUSTFS_CONSOLE_ENABLE:-true}"
+      RUSTFS_OBS_LOG: "off"
+      RUSTFS_LOG_LEVEL: info
+    ports:
+      - "${RUSTFS_HOST_PORT:-9000}:9000"
+      - "${RUSTFS_CONSOLE_HOST_PORT:-9001}:9001"
+    volumes:
+      - rustfs-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9000/health || wget -qO- http://localhost:9000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    networks:
+      - dw_net
+
+  # ---------------------------------------------------------------------------
+  # 4. One-shot bucket bootstrap + spreadsheet upload to the landing zone
+  # ---------------------------------------------------------------------------
+  rustfs-init:
+    build:
+      context: .
+      dockerfile: images/rustfs-init/Dockerfile
+    image: drug-intel-dw/rustfs-init:latest
+    container_name: rustfs-init
+    restart: "no"
+    environment:
+      DW_S3_ENDPOINT_URL: http://rustfs:9000
+      DW_S3_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
+      DW_S3_SECRET_KEY: ${RUSTFS_SECRET_KEY}
+      DW_S3_BUCKET: ${RUSTFS_BUCKET:-dw-landing}
+      DW_SPREADSHEET_DIR: /spreadsheets
+      TZ: ${TZ:-UTC}
+    volumes:
+      - ./:/spreadsheets:ro
+    depends_on:
+      - rustfs
+    networks:
+      - dw_net
+
+  # ---------------------------------------------------------------------------
+  # 5a. Airflow metadata database (Postgres)
+  # ---------------------------------------------------------------------------
+  airflow-postgres:
+    image: postgres:15-alpine
+    container_name: airflow-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${AIRFLOW_POSTGRES_DB:-airflow}
+      POSTGRES_USER: ${AIRFLOW_POSTGRES_USER:-airflow}
+      POSTGRES_PASSWORD: ${AIRFLOW_POSTGRES_PASSWORD:-airflow_pw}
+      TZ: ${TZ:-UTC}
+    volumes:
+      - airflow-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${AIRFLOW_POSTGRES_USER:-airflow} -d ${AIRFLOW_POSTGRES_DB:-airflow}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - dw_net
+
+  # ---------------------------------------------------------------------------
+  # 5b. Airflow - webserver + scheduler
+  # ---------------------------------------------------------------------------
+  airflow-init:
+    <<: *airflow-common
+    container_name: airflow-init
+    restart: "no"
+    command: >
+      bash -c "airflow db migrate && airflow users create --username ${AIRFLOW_ADMIN_USER:-admin} --password ${AIRFLOW_ADMIN_PASSWORD:-admin} --firstname DW --lastname Admin --role Admin --email dw@example.gov || true"
+    depends_on:
+      airflow-postgres:
+        condition: service_healthy
+    networks:
+      - dw_net
+      - oltp_net
+
+  airflow:
+    <<: *airflow-common
+    container_name: airflow
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      airflow-postgres:
+        condition: service_healthy
+      rustfs:
+        condition: service_started
+      oltp-mysql:
+        condition: service_healthy
+      olap-mysql:
+        condition: service_healthy
+    ports:
+      - "${AIRFLOW_HOST_PORT:-8080}:8080"
+    command: >
+      bash -c "airflow webserver --port 8080 &
+             exec airflow scheduler"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 40s
+    networks:
+      - dw_net
+      - oltp_net
+
+  # ---------------------------------------------------------------------------
+  # 6. OLAP MySQL - star schema target + analytical views
+  # ---------------------------------------------------------------------------
+  olap-mysql:
+    image: mysql:${MYSQL_TAG:-8.0}
+    container_name: olap-mysql
+    restart: unless-stopped
+    command: >
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+      --max_allowed_packet=256M
+    environment:
+      MYSQL_ROOT_PASSWORD: ${OLAP_ROOT_PASSWORD:-olap_root_pw_change_me}
+      MYSQL_DATABASE: ${OLAP_DB_NAME:-olap_dw}
+      MYSQL_USER: ${OLAP_DB_USER:-dw_admin}
+      MYSQL_PASSWORD: ${OLAP_DB_PASSWORD:-dw_admin_pw}
+      TZ: ${TZ:-UTC}
+    ports:
+      - "${OLAP_MYSQL_HOST_PORT:-3307}:3306"
+    volumes:
+      - olap-data:/var/lib/mysql
+      - ./db/olap/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 40s
+    networks:
+      - dw_net
+
+  # ---------------------------------------------------------------------------
+  # 7. Metabase BI dashboard (read-only analytical querying)
+  # ---------------------------------------------------------------------------
+  dashboard:
+    image: metabase/metabase:${METABASE_TAG:-latest}
+    container_name: dashboard
+    restart: unless-stopped
+    environment:
+      MB_DB_TYPE: h2
+      MB_DB_DBNAME: metabase_db
+      MB_DB_FILE: /metabase-data/metabase.db
+      MB_JETTY_HOST: 0.0.0.0
+      MB_JETTY_PORT: "3000"
+      JAVA_TIMEZONE: ${TZ:-UTC}
+    ports:
+      - "${METABASE_HOST_PORT:-3000}:3000"
+    volumes:
+      - metabase-data:/metabase-data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 40s
+    networks:
+      - dw_net
+
+  # ---------------------------------------------------------------------------
+  # 7b. One-shot Metabase bootstrap: registers the read-only OLAP connection
+  # ---------------------------------------------------------------------------
+  dashboard-init:
+    build:
+      context: .
+      dockerfile: images/metabase-init/Dockerfile
+    image: drug-intel-dw/metabase-init:latest
+    container_name: dashboard-init
+    restart: "no"
+    environment:
+      METABASE_URL: http://dashboard:3000
+      METABASE_ADMIN_EMAIL: ${METABASE_ADMIN_EMAIL:-admin@example.gov}
+      METABASE_ADMIN_PASSWORD: ${METABASE_ADMIN_PASSWORD:-Metabase!2345}
+      DW_OLAP_HOST: olap-mysql
+      DW_OLAP_PORT: "3306"
+      DW_OLAP_DB: ${OLAP_DB_NAME:-olap_dw}
+      DW_OLAP_USER: ${OLAP_DB_READONLY_USER:-dw_bi}
+      DW_OLAP_PASSWORD: ${OLAP_DB_READONLY_PASSWORD:-dw_bi_pw}
+      DW_S3_BUCKET: ${RUSTFS_BUCKET:-dw-landing}
+    depends_on:
+      dashboard:
+        condition: service_healthy
+      olap-mysql:
+        condition: service_healthy
+    networks:
+      - dw_net
+
+networks:
+  dw_net:
+    name: dw_net
+    driver: bridge
+  oltp_net:
+    name: oltp_net
+    driver: bridge
+
+volumes:
+  oltp-data:
+  olap-data:
+  rustfs-data:
+  airflow-postgres-data:
+  airflow-logs:
+  metabase-data:
