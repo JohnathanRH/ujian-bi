@@ -306,6 +306,67 @@ python tools/verify_loaders_offline.py  # loaders, key maps, idempotency
 `tools/xlsx_inspect.py` is a dependency-free workbook inspector (standard
 library only) that is handy when the UNODC workbooks are updated.
 
+### 5.8 The BI connection is registered
+
+`dashboard-init` registers the read-only OLAP connection inside Metabase and
+then syncs the schema.  Both steps are logged by the one-shot container:
+
+```bash
+docker compose logs dashboard-init
+```
+
+Expected output:
+
+```
+[metabase-init] first-run setup completed (admin: admin@example.gov)
+[metabase-init] admin session established (admin@example.gov)
+[metabase-init] registered 'UNODC Drug Intelligence DW' (id=2)
+[metabase-init] schema synced: dim_date, dim_geography, …, vw_trafficking_volume_trends
+```
+
+The connection is then listed at **http://localhost:3000 → Browse data →
+UNODC Drug Intelligence DW**.
+
+If the connection is missing, `dashboard-init` failed before it could register
+it; the log shows why.  Re-run it at any time — it is idempotent and skips a
+database that already exists:
+
+```bash
+docker compose run --rm dashboard-init
+```
+
+Two situations need different remedies:
+
+| Symptom in the log | Cause | Fix |
+|--------------------|-------|-----|
+| `could not authenticate as <email> (401)` | The Metabase instance was initialised in the browser with a *different* admin account, so `METABASE_ADMIN_EMAIL` / `METABASE_ADMIN_PASSWORD` in `.env` do not match. | Put the admin you actually created into `.env` and re-run `dashboard-init` — or start over with a fresh instance (below). |
+| `instance already initialised (has-user-setup=true)` | The instance was set up previously. | Expected on a re-run; harmless. |
+
+Starting over with a clean Metabase (the warehouse data is **not** touched):
+
+```bash
+docker compose rm -sf dashboard
+docker volume rm $(docker volume ls -q | grep metabase-data)
+docker compose up -d --build
+```
+
+### 5.9 Metabase API notes
+
+`scripts/init_metabase.py` talks to the Metabase REST API, whose shape has
+changed over the years.  The script targets the API of `metabase/metabase`
+v0.64.x and handles the following, which older versions of the script got
+wrong:
+
+* `POST /api/setup` expects `{token, user: {...}, prefs: {...}}`; the `token`
+  comes from `GET /api/session/properties` (`setup-token`).  The flat
+  `{email, password, site_name}` payload of older Metabase versions is
+  rejected with HTTP 400.
+* API calls authenticate with the `metabase.SESSION` **cookie**.  The
+  `X-Autogen-Session-Id` header that older versions accepted is ignored and
+  answers with HTTP 401.
+* `POST /api/database` rejects `"schedules": []` — the field has to be a map
+  of schedule maps, so it is omitted.
+
 ---
 
 ## 6. Repository layout

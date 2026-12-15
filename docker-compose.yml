@@ -291,6 +291,7 @@ services:
       MB_DB_FILE: /metabase-data/metabase.db
       MB_JETTY_HOST: 0.0.0.0
       MB_JETTY_PORT: "3000"
+      MB_SESSION_SECRET_KEY: ${METABASE_SESSION_SECRET_KEY:-}
       JAVA_TIMEZONE: ${TZ:-UTC}
     ports:
       - "${METABASE_HOST_PORT:-3000}:3000"
