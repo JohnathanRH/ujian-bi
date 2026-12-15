@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "dags", "includ
 
 import pandas as pd
 
+import dw_pipeline
 import spreadsheet_parsers as sp
 import transforms
 import worldbank
@@ -40,9 +41,18 @@ prevalence = sp.parse_prevalence(PREV)
 prices = sp.parse_prices(PRICES)
 purities = sp.parse_purities(PRICES)
 seizures = sp.parse_unodc_seizures(SEIZ)
-check("prevalence rows", len(prevalence) > 3000, f"({len(prevalence)})")
+check("prevalence rows", len(prevalence) > 2500, f"({len(prevalence)})")
 check("prevalence has no missing region", prevalence["region"].isna().sum() == 0)
 check("prevalence NPS periods", set(prevalence["prevalence_period"]) >= {"Annual", "Lifetime", "Past year", "Past Month"})
+# The NPS sheet reports Total / Male / Female as *columns* of one
+# observation.  They must be pivoted into a single row per (country,
+# substance, year, period) - emitting them as separate rows used to triple
+# the NPS row count and collapse onto the natural key.
+_nps = prevalence[prevalence["drug_category"] == "NPS"]
+check("NPS is pivoted, not triple counted",
+      len(_nps) < 700 and _nps["male_pct"].notna().any() and _nps["female_pct"].notna().any(),
+      f"(nps rows={len(_nps)}, male={int(_nps['male_pct'].notna().sum())}, "
+      f"female={int(_nps['female_pct'].notna().sum())})")
 check("price rows", len(prices) == 4711, f"({len(prices)})")
 check("price levels", set(prices["level_of_sale"]) == {"Retail", "Wholesale"})
 check("price groups canonical", "Cannabis-type drugs" in set(prices["drug_group"]))
@@ -94,9 +104,18 @@ check("all countries resolved", not resolver.unmatched, str(resolver.unmatched))
 
 print("=" * 78)
 print("4. DIMENSION CANDIDATES")
-geo_candidates = transforms.geography_candidates(seizure_lookup, population)
+extra_countries = dw_pipeline.collect_workbook_countries(
+    (prices, purities, prevalence), resolver
+)
+geo_candidates = transforms.geography_candidates(
+    seizure_lookup, population, extra_countries
+)
 check("geo candidates", len(geo_candidates) > 200, f"({len(geo_candidates)})")
 check("geo unique iso3", len({g["iso3_code"] for g in geo_candidates}) == len(geo_candidates))
+# Taiwan appears only in the prevalence workbook - it must still get a row in
+# dim_geography, otherwise every fact row that references it is dropped.
+check("workbook-only countries reach dim_geography",
+      "TWN" in {g["iso3_code"] for g in geo_candidates})
 
 # simulated operational data (mirrors the seeder output)
 rng = __import__("random").Random(7)
@@ -156,6 +175,11 @@ print("5. FACT TRANSFORMS")
 macro = transforms.build_macro_seizure_rows(seizures, agency, geo_map, substance_map, resolver)
 check("macro rows", len(macro) > 17000, f"({len(macro)})")
 check("macro record ids unique", len({r["record_id"] for r in macro}) == len(macro))
+# the natural key is stored in a VARCHAR(191) column, so it has to stay
+# bounded no matter how long the source drug names are
+check("macro record ids bounded",
+      all(len(r["record_id"]) <= 191 for r in macro),
+      f"(max {max(len(r['record_id']) for r in macro)})")
 check("macro has UNODC + AGENCY",
       {r["source_system"] for r in macro} == {"UNODC", "AGENCY"})
 check("macro keys valid", all(r["geo_key"] in geo_map.values() and r["substance_key"] in substance_map.values()

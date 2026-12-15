@@ -86,9 +86,15 @@ def upsert_rows(
     rows = list(rows)
     if not rows:
         return 0
-    if update_columns is None:
-        update_columns = [c for c in rows[0].keys() if c not in key_columns]
     columns = list(rows[0].keys())
+    if update_columns is None:
+        update_columns = [c for c in columns if c not in key_columns]
+    elif not update_columns:
+        # `dim_market_level` has no updatable attributes - it is fully
+        # described by its natural key.  Emitting an empty
+        # "ON DUPLICATE KEY UPDATE" clause is a syntax error, so the key
+        # itself is re-assigned as a no-op instead.
+        update_columns = [column for column in columns if column in key_columns]
     column_sql = ", ".join(f"`{column}`" for column in columns)
     placeholders = ", ".join(["%s"] * len(columns))
     update_sql = ", ".join(

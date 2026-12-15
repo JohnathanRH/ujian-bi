@@ -32,7 +32,21 @@ FORENSIC_UNIT_TYPE = "Gram"
 # ---------------------------------------------------------------------------
 def _hash(*parts: Any) -> str:
     raw = "|".join("" if p is None else str(p) for p in parts)
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _record_id(prefix: str, *parts: Any) -> str:
+    """Build a deterministic, bounded natural key for a fact row.
+
+    The natural key used to be the raw source values joined with ``|``.  Those
+    values include free text (long UNODC aggregate drug names, methodological
+    notes), so the key could grow past the ``VARCHAR(191)`` column and the
+    whole load aborted with ``Data too long for column 'record_id'``.
+    Hashing the identifying values keeps the key short and stable while
+    remaining a pure function of the row's identity, which is what makes the
+    UPSERTs idempotent.
+    """
+    return f"{prefix}|{_hash(*parts)}"
 
 
 def _clean(value: Any) -> str | None:
@@ -219,7 +233,9 @@ def build_macro_seizure_rows(
             source_detail = _clean(row.get("source"))
             rows.append(
                 {
-                    "record_id": f"UNODC-SEIZ|{iso3}|{year}|{group}|{subgroup}|{name}|{source_detail}",
+                    "record_id": _record_id(
+                        "UNODC-SEIZ", iso3, year, group, subgroup, name, source_detail
+                    ),
                     "geo_key": geo_key,
                     "substance_key": substance_key,
                     "date_key": year,
@@ -249,7 +265,7 @@ def build_macro_seizure_rows(
             year = int(getattr(incident_date, "year", incident_date))
             rows.append(
                 {
-                    "record_id": f"AGENCY-SEIZ|{row.get('incident_id')}",
+                    "record_id": _record_id("AGENCY-SEIZ", row.get("incident_id")),
                     "geo_key": geo_key,
                     "substance_key": substance_key,
                     "date_key": year,
@@ -285,19 +301,24 @@ def build_price_purity_rows(
     """UNODC prices, UNODC purities, OSINT listings and forensic results."""
     rows: list[dict] = []
 
-    def resolve_geo(country: str | None) -> int | None:
+    def resolve_geo(country: str | None) -> tuple[str, int] | None:
+        """Resolve a country label onto (iso3, geo_key)."""
         if not country or resolver is None:
             return None
         iso3 = resolver.resolve(country)
         if not iso3:
             return None
-        return geo_map.get(iso3)
+        geo_key = geo_map.get(iso3)
+        if geo_key is None:
+            return None
+        return iso3, geo_key
 
     if prices is not None and not prices.empty:
         for _, row in prices.iterrows():
-            geo_key = resolve_geo(row.get("country"))
-            if geo_key is None:
+            resolved = resolve_geo(row.get("country"))
+            if resolved is None:
                 continue
+            iso3, geo_key = resolved
             group = normalize_drug_group(row.get("drug_group"))
             name = normalize_drug_name(row.get("drug_name"))
             subgroup = derive_subgroup(name, group)
@@ -312,7 +333,12 @@ def build_price_purity_rows(
             typical = _number(row.get("typical_price_usd"))
             rows.append(
                 {
-                    "record_id": f"UNODC-PRICE|{geo_key}|{row.get('year')}|{group}|{name}|{level}|{unit}|{_clean(row.get('specify'))}",
+                    "record_id": _record_id(
+                        "UNODC-PRICE", iso3, row.get("year"), group, name,
+                        level, unit, _clean(row.get("specify")),
+                        typical, _number(row.get("min_price_usd")),
+                        _number(row.get("max_price_usd")),
+                    ),
                     "geo_key": geo_key,
                     "substance_key": substance_key,
                     "market_level_key": market_key,
@@ -337,9 +363,10 @@ def build_price_purity_rows(
 
     if purities is not None and not purities.empty:
         for _, row in purities.iterrows():
-            geo_key = resolve_geo(row.get("country"))
-            if geo_key is None:
+            resolved = resolve_geo(row.get("country"))
+            if resolved is None:
                 continue
+            iso3, geo_key = resolved
             group = normalize_drug_group(row.get("drug_group"))
             name = normalize_drug_name(row.get("drug_name"))
             subgroup = derive_subgroup(name, group)
@@ -354,7 +381,12 @@ def build_price_purity_rows(
                 continue
             rows.append(
                 {
-                    "record_id": f"UNODC-PURITY|{geo_key}|{row.get('year')}|{group}|{name}|{level}|{measurement}",
+                    "record_id": _record_id(
+                        "UNODC-PURITY", iso3, row.get("year"), group, name,
+                        level, measurement, _number(row.get("typical_purity_pct")),
+                        _number(row.get("min_purity_pct")),
+                        _number(row.get("max_purity_pct")),
+                    ),
                     "geo_key": geo_key,
                     "substance_key": substance_key,
                     "market_level_key": market_key,
@@ -535,7 +567,11 @@ def build_prevalence_rows(
             estimated_users = round(prevalence_pct / 100.0 * population_15_64, 2)
         rows.append(
             {
-                "record_id": f"UNODC-PREV|{iso3}|{category}|{year}|{row.get('prevalence_period')}|{_clean(row.get('source'))}",
+                "record_id": _record_id(
+                    "UNODC-PREV", iso3, group, subgroup, name, year,
+                    row.get("prevalence_period"), _clean(row.get("age_range")),
+                    _clean(row.get("source")), _clean(row.get("method")),
+                ),
                 "geo_key": geo_key,
                 "substance_key": substance_key,
                 "date_key": year,
@@ -571,8 +607,16 @@ def build_prevalence_rows(
 def geography_candidates(
     seizure_lookup: Iterable[tuple[str, str, str, str]],
     population_frame: pd.DataFrame | None = None,
+    extra_countries: Iterable[tuple[str, str, str, str]] = (),
 ) -> list[dict]:
-    """Build the dim_geography candidate rows from every source."""
+    """Build the dim_geography candidate rows from every source.
+
+    ``extra_countries`` carries ``(iso3, country, region, sub_region)``
+    tuples for countries that only appear in the price / purity / prevalence
+    workbooks.  Without them those countries are resolved to an ISO3 code but
+    have no row in ``dim_geography``, so every fact row that references them
+    is silently dropped.
+    """
     rows: dict[str, dict] = {}
 
     def add(iso3, country_name, region=None, sub_region=None, wb_region=None, iso2=None):
@@ -602,6 +646,9 @@ def geography_candidates(
                 entry[field] = value
 
     for iso3, country, region, sub_region in seizure_lookup:
+        add(iso3, country, region, sub_region)
+
+    for iso3, country, region, sub_region in extra_countries:
         add(iso3, country, region, sub_region)
 
     if population_frame is not None and not population_frame.empty:

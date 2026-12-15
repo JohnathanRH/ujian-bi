@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS `dim_substance` (
   `substance_key`        INT          NOT NULL AUTO_INCREMENT,
   `drug_group`           VARCHAR(90)  NOT NULL,
   `drug_subgroup`        VARCHAR(90)  NOT NULL DEFAULT 'Unclassified',
-  `drug_name`            VARCHAR(160) NOT NULL,
+  `drug_name`            VARCHAR(255) NOT NULL,
   `is_synthetic_or_nps`  TINYINT(1)   NOT NULL DEFAULT 0,
   `is_controlled`        TINYINT(1)   NOT NULL DEFAULT 1,
   `created_at`           TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,

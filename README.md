@@ -125,6 +125,12 @@ docker compose exec airflow airflow dags trigger etl_rustfs_to_olap
 Every fact table carries a deterministic `record_id` natural key, so all loads
 are **idempotent UPSERTs** — re-running a DAG never duplicates a row.
 
+The natural key is `<source>|<sha1 of the identifying values>`.  The
+identifying values include free text (long UNODC aggregate drug names,
+methodological notes), so they are hashed rather than concatenated: the key
+then always fits its `VARCHAR(191)` column no matter how verbose the source
+label is, while remaining a pure function of the row's identity.
+
 ### Analytical views
 
 | View | Question it answers |
@@ -165,7 +171,11 @@ are **idempotent UPSERTs** — re-running a DAG never duplicates a row.
   resolves correctly), the `Total` column of the *Tranquillizers and sedatives* sheet
   is normalised onto `Best`, and the **NPS** sheet is read with the two-row header
   `header=[2, 3]` so `Lifetime / Past year / Past Month` × `Total / Male / Female`
-  are flattened into 14 unique columns.
+  are flattened into 14 unique columns.  On the NPS sheet `Total`, `Male` and
+  `Female` are **columns of one observation**, so they are pivoted into a single
+  row per (country, substance, year, period) with the gender breakdown kept in
+  `male_pct` / `female_pct` — emitting them as three separate rows used to
+  triple-count the NPS observations and collapse them onto the natural key.
 * **`8.1_Prices_and_purities…xlsx`** – both sheets are read with `header=1`.  The
   sheets order `LevelOfSale` and `DrugGroup` differently, so the columns are selected
   **by name** and the values are validated (a genuinely swapped header is detected
@@ -181,6 +191,12 @@ are **idempotent UPSERTs** — re-running a DAG never duplicates a row.
 by the World Bank (`United States`, `Bahamas`, `Netherlands`) onto one ISO3 code,
 with an explicit alias table for the remaining 20-odd variants.  The result is a
 single `dim_geography` shared by every fact table.
+
+`dim_geography` is seeded from the seizure workbook and the World Bank
+population extract, plus any country that appears **only** in the price /
+purity / prevalence workbooks (Taiwan is the only one in the current data
+set).  Without that third source such a country resolves to an ISO3 code but
+has no dimension row, and every fact row referencing it is silently dropped.
 
 ---
 
@@ -224,9 +240,9 @@ UNION ALL SELECT 'fact_price_purity', COUNT(*) FROM fact_price_purity
 UNION ALL SELECT 'fact_population_prevalence', COUNT(*) FROM fact_population_prevalence;"
 ```
 
-Roughly 220 countries, ~270 substances, ~23 700 seizure rows (~17 700 UNODC
-macro rows plus ~6 000 agency incidents), ~14 300 price/purity/OSINT/forensic
-rows and ~2 700 prevalence observations are expected.
+Roughly 220 countries, ~290 substances, ~23 700 seizure rows (~17 700 UNODC
+macro rows plus ~6 000 agency incidents), ~14 400 price/purity/OSINT/forensic
+rows and ~2 900 prevalence observations are expected.
 
 ### 5.4 The analytical views answer real questions
 
@@ -258,7 +274,24 @@ WHERE synthetic_seizure_kg > 0 ORDER BY year DESC LIMIT 20;
 Trigger both DAGs a second time and confirm the row counts do not change
 (the ETL uses `INSERT … ON DUPLICATE KEY UPDATE` on the `record_id` natural key).
 
-### 5.6 Offline checks (no Docker required)
+### 5.6 Upgrading an existing deployment
+
+`db/olap/init/*.sql` only runs when MySQL initialises an **empty** data
+directory, so a deployment that was created before the wide-text columns were
+introduced keeps the original narrow ones and the ETL aborts with
+`Data too long for column 'record_id'`.  Apply the migration once:
+
+```bash
+docker compose exec -T olap-mysql \
+  mysql -udw_admin -pdw_admin_pw olap_dw \
+  < db/olap/migrations/01_widen_text_columns.sql
+```
+
+The script is idempotent, so it is safe to run more than once.  A fresh
+`docker compose up -d --build` already creates the columns at the right
+width and needs no migration.
+
+### 5.7 Offline checks (no Docker required)
 
 Two offline suites exercise the parsers, the transformation layer and the
 Airflow loaders (with an in-memory S3 + MySQL double) against the real
@@ -283,7 +316,8 @@ library only) that is handy when the UNODC workbooks are updated.
 ├── .env / .env.example           # ports, credentials, image tags
 ├── db/
 │   ├── oltp/init/                # source OLTP schema + read-only user
-│   └── olap/init/                # dimensions, facts, analytical views, grants
+│   ├── olap/init/                # dimensions, facts, analytical views, grants
+│   └── olap/migrations/          # idempotent upgrades for existing deployments
 ├── dags/
 │   ├── extract_to_rustfs.py      # DAG 1
 │   ├── etl_rustfs_to_olap.py     # DAG 2

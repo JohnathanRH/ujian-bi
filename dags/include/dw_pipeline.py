@@ -269,6 +269,36 @@ def build_geography_resolver(seizures: pd.DataFrame, population: pd.DataFrame):
     return build_resolver(seizure_lookup, wb_countries), seizure_lookup
 
 
+def collect_workbook_countries(frames, resolver) -> list[tuple[str, str, str, str]]:
+    """Countries that only appear in the price / purity / prevalence workbooks.
+
+    ``dim_geography`` is seeded from the seizure workbook and the World Bank
+    population extract.  A country that occurs in none of those two - Taiwan
+    is the only one in the current data set - still resolves to an ISO3 code
+    through the alias table, but without a row in ``dim_geography`` every
+    fact row that references it is dropped on the foreign key lookup.
+
+    Returns ``(iso3, country, region, sub_region)`` tuples.
+    """
+    found: dict[str, tuple[str, str, str]] = {}
+    for frame in frames:
+        if frame is None or frame.empty:
+            continue
+        for _, row in frame.iterrows():
+            country = row.get("country")
+            if not country:
+                continue
+            iso3 = resolver.resolve(country)
+            if not iso3 or iso3 in found:
+                continue
+            found[iso3] = (
+                str(country).strip(),
+                str(row.get("region") or "Unknown").strip() or "Unknown",
+                str(row.get("sub_region") or "Unclassified").strip() or "Unclassified",
+            )
+    return [(iso3, name, region, sub) for iso3, (name, region, sub) in sorted(found.items())]
+
+
 def load_dimensions(connection, client) -> dict[str, Any]:
     """Load every dimension and publish the surrogate key maps to S3."""
     seizures = _read_staged(client, "unodc_seizures")
@@ -293,7 +323,12 @@ def load_dimensions(connection, client) -> dict[str, Any]:
     olap_loaders.load_dim_date(connection, years)
 
     # --- dim_geography ----------------------------------------------------
-    geo_candidates = transforms.geography_candidates(seizure_lookup, population)
+    workbook_countries = collect_workbook_countries(
+        (prices, purities, prevalence), resolver
+    )
+    geo_candidates = transforms.geography_candidates(
+        seizure_lookup, population, workbook_countries
+    )
     geo_map = olap_loaders.load_dim_geography(connection, geo_candidates)
 
     # --- dim_substance ----------------------------------------------------

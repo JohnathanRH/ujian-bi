@@ -88,11 +88,18 @@ def report_load_statistics(**context) -> dict:
     return counts
 
 
-def latest_extract_execution_date(**context):
+def latest_extract_execution_date(logical_date, **kwargs):
     """Execution date of the most recent ``extract_to_rustfs`` run.
 
     The sensor would otherwise look for a run with exactly the same logical
     date, which never matches when a DAG is triggered manually.
+
+    Airflow calls ``execution_date_fn`` as ``fn(logical_date, **context_keys)``
+    where ``context_keys`` always contains a ``"context"`` entry.  The
+    parameter must therefore *not* be named ``context`` — naming it that
+    collides with the reserved key and raises
+    ``ValueError: The key 'context' in args is a part of kwargs and therefore
+    reserved.`` before the sensor ever pokes.
     """
     try:
         from airflow.models.dagrun import DagRun
@@ -109,7 +116,7 @@ def latest_extract_execution_date(**context):
             return run.execution_date
     except Exception as exc:  # noqa: BLE001
         LOGGER.warning("could not resolve the latest extract run: %s", exc)
-    return context["execution_date"] - timedelta(minutes=5)
+    return logical_date - timedelta(minutes=5)
 
 
 with DAG(

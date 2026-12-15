@@ -315,38 +315,51 @@ def _parse_prevalence_nps(path: str) -> pd.DataFrame:
         substance = _clean_text(df[col_substance].iloc[row]) if col_substance else None
         nps_type = nps_types[row]
         for period, columns in period_columns.items():
+            # One record per (row, period): Total / Male / Female are *columns*
+            # of the same observation, not separate observations.  Emitting
+            # them as separate rows made them collide on the natural key and
+            # silently lose the substance level breakdown.
+            values: dict[str, float] = {"Total": None, "Male": None, "Female": None}
             for column in columns:
                 value = _to_number(df[column].iloc[row])
                 if value is None:
                     continue
                 label = str(column)
-                gender = ""
+                gender = "Total"
                 if label.endswith("Male"):
                     gender = "Male"
                 elif label.endswith("Female"):
                     gender = "Female"
-                records.append(
-                    {
-                        "drug_category": "NPS",
-                        "substance_name": substance or nps_type or "NPS",
-                        "region": regions[row],
-                        "sub_region": sub_regions[row],
-                        "country": country,
-                        "year": year,
-                        "prevalence_pct": value,
-                        "low_pct": None,
-                        "high_pct": None,
-                        "male_pct": value if gender == "Male" else None,
-                        "female_pct": value if gender == "Female" else None,
-                        "age_range": _clean_text(df[col_age].iloc[row]) if col_age else None,
-                        "source": _clean_text(df[col_source].iloc[row]) if col_source else None,
-                        "method": None,
-                        "adjustment_notes": None,
-                        "specific_notes": nps_type,
-                        "prevalence_period": period,
-                        "nps_type": nps_type,
-                    }
-                )
+                values[gender] = value
+            total, male, female = values["Total"], values["Male"], values["Female"]
+            if total is None and male is None and female is None:
+                continue
+            if total is None:
+                # UNODC occasionally reports only a gender breakdown; the
+                # best available estimate is then the widest one.
+                total = max(value for value in (male, female) if value is not None)
+            records.append(
+                {
+                    "drug_category": "NPS",
+                    "substance_name": substance or nps_type or "NPS",
+                    "region": regions[row],
+                    "sub_region": sub_regions[row],
+                    "country": country,
+                    "year": year,
+                    "prevalence_pct": total,
+                    "low_pct": None,
+                    "high_pct": None,
+                    "male_pct": male,
+                    "female_pct": female,
+                    "age_range": _clean_text(df[col_age].iloc[row]) if col_age else None,
+                    "source": _clean_text(df[col_source].iloc[row]) if col_source else None,
+                    "method": None,
+                    "adjustment_notes": None,
+                    "specific_notes": nps_type,
+                    "prevalence_period": period,
+                    "nps_type": nps_type,
+                }
+            )
     return pd.DataFrame.from_records(records)
 
 
